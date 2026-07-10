@@ -1,4 +1,7 @@
+import json
 import re
+import time
+from datetime import date
 from html import unescape
 from urllib.request import Request, urlopen
 from urllib.error import URLError, HTTPError
@@ -31,25 +34,103 @@ def nettoyer_page_html(html_page):
     return texte_page
 
 
-def telecharger_page_boursorama(url):
-    requete = Request(
-        url,
-        headers={
-            "User-Agent": "Mozilla/5.0"
-        }
-    )
+def telecharger_page_boursorama(url, nombre_tentatives=3):
+    # On se fait passer pour un vrai navigateur (Chrome sur Windows) pour
+    # limiter le risque d'être bloqué ou de recevoir une page dégradée.
+    en_tetes = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    }
 
-    with urlopen(requete, timeout=10) as response:
-        html_page = response.read().decode("utf-8", errors="ignore")
+    derniere_erreur = None
 
-    return html_page
+    for tentative in range(nombre_tentatives):
+        try:
+            requete = Request(url, headers=en_tetes)
+
+            with urlopen(requete, timeout=10) as response:
+                html_page = response.read().decode("utf-8", errors="ignore")
+
+            # Si la page reçue est anormalement courte, on considère que le
+            # site n'a pas renvoyé la vraie page (bocage / erreur temporaire)
+            # et on retente.
+            if len(html_page) < 5000:
+                raise ValueError("Page reçue trop courte, probablement invalide")
+
+            return html_page
+
+        except (HTTPError, URLError, TimeoutError, ValueError) as erreur:
+            derniere_erreur = erreur
+            # Petite pause avant de retenter, pour ne pas enchaîner les
+            # requêtes trop vite (ce qui peut déclencher un blocage).
+            time.sleep(0.6 * (tentative + 1))
+
+    raise derniere_erreur if derniere_erreur else RuntimeError("Échec du téléchargement")
 
 
-def recuperer_cours_boursorama(url):
+@st.cache_data(ttl=300, show_spinner=False)
+def recuperer_donnees_bitcoin():
+    """
+    Récupère le cours actuel du Bitcoin en USD et sa variation YTD via
+    l'API CoinGecko (gratuite, sans clé requise). On préfère cette API à
+    du scraping Boursorama : c'est une source pensée pour donner des
+    données au format JSON, donc bien plus stable et fiable qu'une page
+    web faite pour être lue par des humains.
+    """
+    en_tetes = {"User-Agent": "Mozilla/5.0"}
+
     try:
-        html_page = telecharger_page_boursorama(url)
-        texte_page = nettoyer_page_html(html_page)
+        # 1. Cours actuel
+        requete_prix = Request(
+            "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd",
+            headers=en_tetes
+        )
+        with urlopen(requete_prix, timeout=10) as reponse:
+            prix_actuel = json.loads(reponse.read())["bitcoin"]["usd"]
 
+        # 2. Cours au 1er janvier de l'année en cours (pour calculer le YTD)
+        premier_janvier = date(date.today().year, 1, 1).strftime("%d-%m-%Y")
+        requete_historique = Request(
+            f"https://api.coingecko.com/api/v3/coins/bitcoin/history"
+            f"?date={premier_janvier}&localization=false",
+            headers=en_tetes
+        )
+        with urlopen(requete_historique, timeout=10) as reponse:
+            prix_premier_janvier = json.loads(reponse.read())["market_data"]["current_price"]["usd"]
+
+        variation_ytd = (prix_actuel - prix_premier_janvier) / prix_premier_janvier * 100
+
+        cours_affiche = f"{prix_actuel:,.0f} $".replace(",", " ")
+        variation_affichee = f"{'+' if variation_ytd >= 0 else ''}{variation_ytd:.2f}%".replace(".", ",")
+
+        return cours_affiche, variation_affichee
+
+    except Exception:
+        return "N/D", "N/D"
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def recuperer_texte_page_boursorama(url):
+    """
+    Télécharge la page Boursorama UNE SEULE FOIS pour cette URL, et garde
+    le résultat en cache 5 minutes. Avant, le cours, la variation et le
+    consensus déclenchaient chacun leur propre téléchargement (3 requêtes
+    par action, 24 au total pour 8 actions à chaque actualisation), ce qui
+    ralentissait tout et augmentait fortement le risque d'être bloqué par
+    Boursorama. Désormais : 1 requête par action, réutilisée pour tout, et
+    mise en cache pour éviter de re-scraper à chaque clic.
+    """
+    html_page = telecharger_page_boursorama(url)
+    return nettoyer_page_html(html_page)
+
+
+def recuperer_cours_boursorama(texte_page):
+    try:
         recherche = re.search(
             r"Cours\s+.*?([0-9]{1,4},[0-9]{2,3})\s*(?:\(c\))?\s*EUR",
             texte_page,
@@ -61,18 +142,12 @@ def recuperer_cours_boursorama(url):
 
         return "N/D"
 
-    except (HTTPError, URLError, TimeoutError):
-        return "N/D"
-
     except Exception:
         return "N/D"
 
 
-def recuperer_variation_ytd_boursorama(url):
+def recuperer_variation_ytd_boursorama(texte_page):
     try:
-        html_page = telecharger_page_boursorama(url)
-        texte_page = nettoyer_page_html(html_page)
-
         recherche = re.search(
             r"1\s*er\s*Janvier\s*([+-]?[0-9]{1,3},[0-9]{1,2}\s*%)",
             texte_page,
@@ -82,9 +157,6 @@ def recuperer_variation_ytd_boursorama(url):
         if recherche:
             return recherche.group(1).replace(" ", "")
 
-        return "N/D"
-
-    except (HTTPError, URLError, TimeoutError):
         return "N/D"
 
     except Exception:
@@ -275,11 +347,8 @@ def extraire_note_consensus(section_consensus):
     return None
 
 
-def recuperer_consensus_boursorama(url):
+def recuperer_consensus_boursorama(texte_page):
     try:
-        html_page = telecharger_page_boursorama(url)
-        texte_page = nettoyer_page_html(html_page)
-
         section_consensus = extraire_section_consensus(texte_page)
         note = extraire_note_consensus(section_consensus)
 
@@ -287,9 +356,6 @@ def recuperer_consensus_boursorama(url):
             return consensus_non_disponible()
 
         return construire_consensus_depuis_note(note)
-
-    except (HTTPError, URLError, TimeoutError):
-        return consensus_non_disponible()
 
     except Exception:
         return consensus_non_disponible()
@@ -313,41 +379,56 @@ def afficher_consensus(consensus):
     )
 
 
-cours_axa = recuperer_cours_boursorama(URL_AXA)
-cours_fdj = recuperer_cours_boursorama(URL_FDJ)
-cours_sanofi = recuperer_cours_boursorama(URL_SANOFI)
-cours_air_liquide = recuperer_cours_boursorama(URL_AIR_LIQUIDE)
-cours_total_energies = recuperer_cours_boursorama(URL_TOTAL_ENERGIES)
-cours_vinci = recuperer_cours_boursorama(URL_VINCI)
-cours_lvmh = recuperer_cours_boursorama(URL_LVMH)
-cours_schneider_electrics = recuperer_cours_boursorama(URL_SCHNEIDER_ELECTRICS)
+ACTIONS = [
+    ("axa", "AXA", URL_AXA),
+    ("fdj", "FDJ", URL_FDJ),
+    ("sanofi", "Sanofi", URL_SANOFI),
+    ("air_liquide", "Air Liquide", URL_AIR_LIQUIDE),
+    ("total_energies", "Total Energies", URL_TOTAL_ENERGIES),
+    ("vinci", "Vinci", URL_VINCI),
+    ("lvmh", "LVMH", URL_LVMH),
+    ("schneider_electrics", "Schneider Electrics", URL_SCHNEIDER_ELECTRICS),
+]
 
-variation_ytd_axa = recuperer_variation_ytd_boursorama(URL_AXA)
-variation_ytd_fdj = recuperer_variation_ytd_boursorama(URL_FDJ)
-variation_ytd_sanofi = recuperer_variation_ytd_boursorama(URL_SANOFI)
-variation_ytd_air_liquide = recuperer_variation_ytd_boursorama(URL_AIR_LIQUIDE)
-variation_ytd_total_energies = recuperer_variation_ytd_boursorama(URL_TOTAL_ENERGIES)
-variation_ytd_vinci = recuperer_variation_ytd_boursorama(URL_VINCI)
-variation_ytd_lvmh = recuperer_variation_ytd_boursorama(URL_LVMH)
-variation_ytd_schneider_electrics = recuperer_variation_ytd_boursorama(URL_SCHNEIDER_ELECTRICS)
+donnees = {}
 
-consensus_axa = recuperer_consensus_boursorama(URL_AXA)
-consensus_fdj = recuperer_consensus_boursorama(URL_FDJ)
-consensus_sanofi = recuperer_consensus_boursorama(URL_SANOFI)
-consensus_air_liquide = recuperer_consensus_boursorama(URL_AIR_LIQUIDE)
-consensus_total_energies = recuperer_consensus_boursorama(URL_TOTAL_ENERGIES)
-consensus_vinci = recuperer_consensus_boursorama(URL_VINCI)
-consensus_lvmh = recuperer_consensus_boursorama(URL_LVMH)
-consensus_schneider_electrics = recuperer_consensus_boursorama(URL_SCHNEIDER_ELECTRICS)
+# On télécharge chaque page UNE SEULE FOIS (au lieu de 3 fois avant), puis
+# on en extrait le cours, la variation et le consensus. Si le téléchargement
+# échoue malgré les tentatives automatiques, on affiche "N/D" proprement
+# au lieu de faire planter toute la page.
+for cle, nom_affiche, url in ACTIONS:
+    try:
+        texte_page = recuperer_texte_page_boursorama(url)
+        cours = recuperer_cours_boursorama(texte_page)
+        variation_ytd = recuperer_variation_ytd_boursorama(texte_page)
+        consensus = recuperer_consensus_boursorama(texte_page)
+    except Exception:
+        cours = "N/D"
+        variation_ytd = "N/D"
+        consensus = consensus_non_disponible()
 
-consensus_axa_html = afficher_consensus(consensus_axa)
-consensus_fdj_html = afficher_consensus(consensus_fdj)
-consensus_sanofi_html = afficher_consensus(consensus_sanofi)
-consensus_air_liquide_html = afficher_consensus(consensus_air_liquide)
-consensus_total_energies_html = afficher_consensus(consensus_total_energies)
-consensus_vinci_html = afficher_consensus(consensus_vinci)
-consensus_lvmh_html = afficher_consensus(consensus_lvmh)
-consensus_schneider_electrics_html = afficher_consensus(consensus_schneider_electrics)
+    donnees[cle] = {
+        "nom": nom_affiche,
+        "cours": cours,
+        "variation_ytd": variation_ytd,
+        "consensus_html": afficher_consensus(consensus),
+    }
+
+    # Petite pause entre deux actions pour rester "poli" avec le site et
+    # éviter de déclencher un blocage anti-robot.
+    time.sleep(0.4)
+
+# Bitcoin : cours et variation YTD via CoinGecko (voir fonction dédiée
+# plus haut). Pas de consensus pour une crypto, donc case laissée vide
+# et grisée comme pour les cas "N/D".
+cours_bitcoin, variation_ytd_bitcoin = recuperer_donnees_bitcoin()
+
+donnees["bitcoin"] = {
+    "nom": "Bitcoin",
+    "cours": cours_bitcoin,
+    "variation_ytd": variation_ytd_bitcoin,
+    "consensus_html": '<span class="empty-cell">—</span>',
+}
 
 st.markdown(
     """
@@ -511,70 +592,27 @@ with col_bouton:
 if bouton_actualiser:
     st.rerun()
 
-st.markdown(
-    f"""
-    <div class="table-card">
-        <table>
-            <thead>
-                <tr>
-                    <th>Entreprise</th>
-                    <th>Cours</th>
-                    <th>Variation YTD</th>
-                    <th>Consensus</th>
-                </tr>
-            </thead>
-            <tbody>
-                <tr>
-                    <td class="company-name">AXA</td>
-                    <td class="price-cell">{cours_axa}</td>
-                    <td class="{classe_variation(variation_ytd_axa)}">{variation_ytd_axa}</td>
-                    <td>{consensus_axa_html}</td>
-                </tr>
-                <tr>
-                    <td class="company-name">FDJ</td>
-                    <td class="price-cell">{cours_fdj}</td>
-                    <td class="{classe_variation(variation_ytd_fdj)}">{variation_ytd_fdj}</td>
-                    <td>{consensus_fdj_html}</td>
-                </tr>
-                <tr>
-                    <td class="company-name">Sanofi</td>
-                    <td class="price-cell">{cours_sanofi}</td>
-                    <td class="{classe_variation(variation_ytd_sanofi)}">{variation_ytd_sanofi}</td>
-                    <td>{consensus_sanofi_html}</td>
-                </tr>
-                <tr>
-                    <td class="company-name">Air Liquide</td>
-                    <td class="price-cell">{cours_air_liquide}</td>
-                    <td class="{classe_variation(variation_ytd_air_liquide)}">{variation_ytd_air_liquide}</td>
-                    <td>{consensus_air_liquide_html}</td>
-                </tr>
-                <tr>
-                    <td class="company-name">Total Energies</td>
-                    <td class="price-cell">{cours_total_energies}</td>
-                    <td class="{classe_variation(variation_ytd_total_energies)}">{variation_ytd_total_energies}</td>
-                    <td>{consensus_total_energies_html}</td>
-                </tr>
-                <tr>
-                    <td class="company-name">Vinci</td>
-                    <td class="price-cell">{cours_vinci}</td>
-                    <td class="{classe_variation(variation_ytd_vinci)}">{variation_ytd_vinci}</td>
-                    <td>{consensus_vinci_html}</td>
-                </tr>
-                <tr>
-                    <td class="company-name">LVMH</td>
-                    <td class="price-cell">{cours_lvmh}</td>
-                    <td class="{classe_variation(variation_ytd_lvmh)}">{variation_ytd_lvmh}</td>
-                    <td>{consensus_lvmh_html}</td>
-                </tr>
-                <tr>
-                    <td class="company-name">Schneider Electrics</td>
-                    <td class="price-cell">{cours_schneider_electrics}</td>
-                    <td class="{classe_variation(variation_ytd_schneider_electrics)}">{variation_ytd_schneider_electrics}</td>
-                    <td>{consensus_schneider_electrics_html}</td>
-                </tr>
-            </tbody>
-        </table>
-    </div>
-    """,
-    unsafe_allow_html=True
+# On construit les lignes du tableau à part, sans indentation ni saut de
+# ligne parasite. Avant, ces lignes étaient générées directement à
+# l'intérieur du bloc HTML avec des espaces d'indentation : Streamlit
+# (via son moteur Markdown) interprétait ça comme un bloc de code brut
+# au lieu de l'afficher comme du HTML, d'où le texte brut affiché à
+# l'écran au lieu du tableau.
+lignes_tableau = ""
+for d in donnees.values():
+    lignes_tableau += (
+        "<tr>"
+        f'<td class="company-name">{d["nom"]}</td>'
+        f'<td class="price-cell">{d["cours"]}</td>'
+        f'<td class="{classe_variation(d["variation_ytd"])}">{d["variation_ytd"]}</td>'
+        f"<td>{d['consensus_html']}</td>"
+        "</tr>"
+    )
+
+tableau_html = (
+    '<div class="table-card"><table><thead><tr>'
+    "<th>Entreprise</th><th>Cours</th><th>Variation YTD</th><th>Consensus</th>"
+    f"</tr></thead><tbody>{lignes_tableau}</tbody></table></div>"
 )
+
+st.markdown(tableau_html, unsafe_allow_html=True)
