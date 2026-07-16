@@ -7,6 +7,7 @@ from urllib.request import Request, urlopen
 from urllib.error import URLError, HTTPError
 
 import streamlit as st
+from bs4 import BeautifulSoup
 
 st.set_page_config(
     page_title="Suivi boursier",
@@ -115,7 +116,7 @@ def recuperer_donnees_bitcoin():
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def recuperer_texte_page_boursorama(url):
+def recuperer_page_boursorama(url):
     """
     Télécharge la page Boursorama UNE SEULE FOIS pour cette URL, et garde
     le résultat en cache 5 minutes. Avant, le cours, la variation et le
@@ -124,21 +125,52 @@ def recuperer_texte_page_boursorama(url):
     ralentissait tout et augmentait fortement le risque d'être bloqué par
     Boursorama. Désormais : 1 requête par action, réutilisée pour tout, et
     mise en cache pour éviter de re-scraper à chaque clic.
+
+    On garde à la fois le HTML brut (nécessaire pour cibler précisément
+    l'élément du cours) et le texte nettoyé (utilisé pour la variation et
+    le consensus).
     """
     html_page = telecharger_page_boursorama(url)
-    return nettoyer_page_html(html_page)
+    texte_page = nettoyer_page_html(html_page)
+    return html_page, texte_page
 
 
-def recuperer_cours_boursorama(texte_page):
+def recuperer_cours_boursorama(html_page):
+    """
+    Le cours est désormais récupéré en ciblant directement l'élément HTML
+    que Boursorama utilise pour l'afficher (une balise <span> avec la
+    classe "c-instrument--last"), au lieu de chercher un nombre suivi de
+    "EUR" n'importe où dans le texte de la page. L'ancienne méthode
+    pouvait accidentellement capturer un autre nombre présent ailleurs
+    sur la page (une variation, un ratio, etc.), ce qui donnait un cours
+    tronqué ou incorrect.
+    """
     try:
+        soupe = BeautifulSoup(html_page, "html.parser")
+
+        element_cours = soupe.select_one(
+            "span.c-instrument--last, span.c-instrument.c-instrument--last"
+        )
+
+        if element_cours and element_cours.get_text(strip=True):
+            valeur = element_cours.get_text(strip=True)
+            valeur = valeur.replace("\xa0", "").replace(" ", "")
+            return valeur + " €"
+
+        # Solution de secours si la structure de la page a changé et que
+        # l'élément ci-dessus n'a pas été trouvé : on retente avec la
+        # méthode par texte, mais en exigeant un nombre complet (au moins
+        # un chiffre avant la virgule et jusqu'à 3 chiffres après), pour
+        # éviter d'attraper un nombre tronqué.
+        texte_page = nettoyer_page_html(html_page)
         recherche = re.search(
-            r"Cours\s+.*?([0-9]{1,4},[0-9]{2,3})\s*(?:\(c\))?\s*EUR",
+            r"Cours\s+.*?([0-9]{1,4}[\s\u00a0]?[0-9]{0,3},[0-9]{2,3})\s*(?:\(c\))?\s*EUR",
             texte_page,
             re.IGNORECASE
         )
 
         if recherche:
-            return recherche.group(1) + " €"
+            return recherche.group(1).replace(" ", "").replace("\xa0", "") + " €"
 
         return "N/D"
 
@@ -398,8 +430,8 @@ donnees = {}
 # au lieu de faire planter toute la page.
 for cle, nom_affiche, url in ACTIONS:
     try:
-        texte_page = recuperer_texte_page_boursorama(url)
-        cours = recuperer_cours_boursorama(texte_page)
+        html_page, texte_page = recuperer_page_boursorama(url)
+        cours = recuperer_cours_boursorama(html_page)
         variation_ytd = recuperer_variation_ytd_boursorama(texte_page)
         consensus = recuperer_consensus_boursorama(texte_page)
     except Exception:
